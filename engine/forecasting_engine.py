@@ -540,16 +540,36 @@ def get_booking_conversion_funnel(region_code: str = None, year: int = 2025) -> 
     total_not_completed = max(total_after_aborts - total_completions, 0)
 
     not_completed_reasons = Counter()
-    for job in iter_jobs_filtered(
-        region_code=region_code,
-        actual_only=True,
-        columns=("region_code", "is_forecast", "requested_date", "status", "job_type"),
-    ):
-        if not _is_actual_job(job):
-            continue
-        if job.get("status") == "Booked":
-            job_type = job.get("job_type") or "Other"
-            not_completed_reasons[job_type] += 1
+    actual_start, actual_end = rolling_actual_window()
+    sql_rows = None
+    try:
+        from engine.sqlite_store import query_rows
+        where = "WHERE is_forecast = '0' AND status = 'Booked' AND requested_date >= ? AND requested_date <= ?"
+        params = [str(actual_start), str(actual_end)]
+        if region_code:
+            where += " AND region_code = ?"
+            params.append(region_code)
+        sql_rows = query_rows(
+            f"SELECT job_type, COUNT(*) AS n FROM master_operations {where} GROUP BY job_type",
+            params,
+        )
+    except Exception:
+        sql_rows = None
+
+    if sql_rows is not None:
+        for row in sql_rows:
+            not_completed_reasons[row.get("job_type") or "Other"] += int(row.get("n") or 0)
+    else:
+        for job in iter_jobs_filtered(
+            region_code=region_code,
+            actual_only=True,
+            columns=("region_code", "is_forecast", "requested_date", "status", "job_type"),
+        ):
+            if not _is_actual_job(job):
+                continue
+            if job.get("status") == "Booked":
+                job_type = job.get("job_type") or "Other"
+                not_completed_reasons[job_type] += 1
 
     reason_breakdown = [
         {
@@ -671,29 +691,66 @@ def get_decomposition_tree(region_code: str = None, year: int = 2025) -> dict:
     reg_loaded     = defaultdict(int)
     reg_not_booked = defaultdict(int)
 
-    for job in iter_jobs_filtered(
-        region_code=region_code,
-        actual_only=True,
-        columns=("region_code", "is_forecast", "requested_date", "booked_date", "primary_channel", "status"),
-    ):
-        if not _is_actual_job(job):
-            continue
+    actual_start, actual_end = rolling_actual_window()
+    sql_rows = None
+    try:
+        from engine.sqlite_store import query_rows
+        where = "WHERE is_forecast = '0' AND requested_date >= ? AND requested_date <= ?"
+        params = [str(actual_start), str(actual_end)]
+        if region_code:
+            where += " AND region_code = ?"
+            params.append(region_code)
+        sql_rows = query_rows(
+            f"SELECT region_code, CASE WHEN booked_date <> '' THEN 1 ELSE 0 END AS booked, "
+            f"primary_channel, status, COUNT(*) AS n "
+            f"FROM master_operations {where} "
+            f"GROUP BY region_code, booked, primary_channel, status",
+            params,
+        )
+    except Exception:
+        sql_rows = None
 
-        reg = job.get("region_code") or "Unknown"
-        reg_loaded[reg] += 1
+    if sql_rows is not None:
+        for row in sql_rows:
+            reg = row.get("region_code") or "Unknown"
+            n = int(row.get("n") or 0)
+            reg_loaded[reg] += n
+            if row.get("booked"):
+                ch = row.get("primary_channel") or "Unknown"
+                status = row.get("status")
+                reg_ch[reg][ch]["bookings"] += n
+                if status == "Cancelled":
+                    reg_ch[reg][ch]["cancellations"] += n
+                elif status == "Aborted":
+                    reg_ch[reg][ch]["aborts"] += n
+                elif status == "Completed":
+                    reg_ch[reg][ch]["completions"] += n
+            else:
+                reg_not_booked[reg] += n
+    else:
+        for job in iter_jobs_filtered(
+            region_code=region_code,
+            actual_only=True,
+            columns=("region_code", "is_forecast", "requested_date", "booked_date", "primary_channel", "status"),
+        ):
+            if not _is_actual_job(job):
+                continue
 
-        if bool(job.get("booked_date")):
-            ch     = job.get("primary_channel") or "Unknown"
-            status = job.get("status")
-            reg_ch[reg][ch]["bookings"] += 1
-            if status == "Cancelled":
-                reg_ch[reg][ch]["cancellations"] += 1
-            elif status == "Aborted":
-                reg_ch[reg][ch]["aborts"] += 1
-            elif status == "Completed":
-                reg_ch[reg][ch]["completions"] += 1
-        else:
-            reg_not_booked[reg] += 1
+            reg = job.get("region_code") or "Unknown"
+            reg_loaded[reg] += 1
+
+            if bool(job.get("booked_date")):
+                ch     = job.get("primary_channel") or "Unknown"
+                status = job.get("status")
+                reg_ch[reg][ch]["bookings"] += 1
+                if status == "Cancelled":
+                    reg_ch[reg][ch]["cancellations"] += 1
+                elif status == "Aborted":
+                    reg_ch[reg][ch]["aborts"] += 1
+                elif status == "Completed":
+                    reg_ch[reg][ch]["completions"] += 1
+            else:
+                reg_not_booked[reg] += 1
 
     def _build_channel(ch, d):
         visits   = max(d["bookings"] - d["cancellations"], 0)

@@ -134,26 +134,60 @@ def get_field_ops_kpis(region_code: str = None, year: int = 2025) -> dict:
     util_values = []
     year_str = str(year)
 
-    for a in iter_engineer_availability_filtered(
-        region_code=region_code,
-        year=year_str,
-        columns=("status", "jobs_completed", "jobs_target", "utilisation_pct"),
-    ):
-        total_availability_days += 1
-        status = a.get("status")
-        if status == "Available":
-            total_available_days += 1
-            total_jobs += to_int(a.get("jobs_completed"))
-            target_jobs += to_int(a.get("jobs_target"))
-            util = to_float(a.get("utilisation_pct"))
-            if util > 0:
-                util_values.append(util)
-        elif status == "Annual Leave":
-            leave_days += 1
-        elif status == "Sick":
-            sick_days += 1
-        elif status == "Training":
-            training_days += 1
+    sql_rows = None
+    try:
+        from engine.sqlite_store import query_rows
+        where = "WHERE year = ?"
+        params = [year_str]
+        if region_code:
+            where += " AND region_code = ?"
+            params.append(region_code)
+        sql_rows = query_rows(
+            f"SELECT status, COUNT(*) AS n, "
+            f"SUM(CAST(COALESCE(NULLIF(jobs_completed,''),'0') AS INTEGER)) AS jc, "
+            f"SUM(CAST(COALESCE(NULLIF(jobs_target,''),'0') AS INTEGER)) AS jt "
+            f"FROM engineer_availability {where} GROUP BY status",
+            params,
+        )
+    except Exception:
+        sql_rows = None
+
+    if sql_rows is not None:
+        for a in sql_rows:
+            n = int(a.get("n") or 0)
+            total_availability_days += n
+            status = a.get("status")
+            if status == "Available":
+                total_available_days += n
+                total_jobs += int(a.get("jc") or 0)
+                target_jobs += int(a.get("jt") or 0)
+            elif status == "Annual Leave":
+                leave_days += n
+            elif status == "Sick":
+                sick_days += n
+            elif status == "Training":
+                training_days += n
+    else:
+        for a in iter_engineer_availability_filtered(
+            region_code=region_code,
+            year=year_str,
+            columns=("status", "jobs_completed", "jobs_target", "utilisation_pct"),
+        ):
+            total_availability_days += 1
+            status = a.get("status")
+            if status == "Available":
+                total_available_days += 1
+                total_jobs += to_int(a.get("jobs_completed"))
+                target_jobs += to_int(a.get("jobs_target"))
+                util = to_float(a.get("utilisation_pct"))
+                if util > 0:
+                    util_values.append(util)
+            elif status == "Annual Leave":
+                leave_days += 1
+            elif status == "Sick":
+                sick_days += 1
+            elif status == "Training":
+                training_days += 1
 
     capacity_rows = [
         r for r in get_capacity_demand()
@@ -279,19 +313,49 @@ def get_engineer_performance(region_code: str = None, year: int = 2025, top_n: i
     """
     by_engineer: dict = defaultdict(lambda: defaultdict(float))
     year_str = str(year)
-    for a in iter_engineer_availability_filtered(
-        region_code=region_code,
-        year=year_str,
-        status="Available",
-        columns=("engineer_id", "jobs_completed", "jobs_target", "region_code", "patch_code", "employment_type"),
-    ):
-        eng = a["engineer_id"]
-        by_engineer[eng]["days"]           += 1
-        by_engineer[eng]["jobs_completed"] += to_float(a["jobs_completed"])
-        by_engineer[eng]["jobs_target"]    += to_float(a["jobs_target"])
-        by_engineer[eng]["region_code"]     = a["region_code"]
-        by_engineer[eng]["patch_code"]      = a["patch_code"]
-        by_engineer[eng]["employment_type"] = a["employment_type"]
+    sql_rows = None
+    try:
+        from engine.sqlite_store import query_rows
+        where = "WHERE year = ? AND status = 'Available'"
+        params = [year_str]
+        if region_code:
+            where += " AND region_code = ?"
+            params.append(region_code)
+        sql_rows = query_rows(
+            f"SELECT engineer_id, region_code, patch_code, employment_type, "
+            f"COUNT(*) AS days, "
+            f"SUM(CAST(COALESCE(NULLIF(jobs_completed,''),'0') AS REAL)) AS jobs_completed, "
+            f"SUM(CAST(COALESCE(NULLIF(jobs_target,''),'0') AS REAL)) AS jobs_target "
+            f"FROM engineer_availability {where} "
+            f"GROUP BY engineer_id, region_code, patch_code, employment_type",
+            params,
+        )
+    except Exception:
+        sql_rows = None
+
+    if sql_rows is not None:
+        for a in sql_rows:
+            eng = a["engineer_id"]
+            by_engineer[eng]["days"]           += to_float(a["days"])
+            by_engineer[eng]["jobs_completed"] += to_float(a["jobs_completed"])
+            by_engineer[eng]["jobs_target"]    += to_float(a["jobs_target"])
+            by_engineer[eng]["region_code"]     = a["region_code"]
+            by_engineer[eng]["patch_code"]      = a["patch_code"]
+            by_engineer[eng]["employment_type"] = a["employment_type"]
+    else:
+        for a in iter_engineer_availability_filtered(
+            region_code=region_code,
+            year=year_str,
+            status="Available",
+            columns=("engineer_id", "jobs_completed", "jobs_target", "region_code", "patch_code", "employment_type"),
+        ):
+            eng = a["engineer_id"]
+            by_engineer[eng]["days"]           += 1
+            by_engineer[eng]["jobs_completed"] += to_float(a["jobs_completed"])
+            by_engineer[eng]["jobs_target"]    += to_float(a["jobs_target"])
+            by_engineer[eng]["region_code"]     = a["region_code"]
+            by_engineer[eng]["patch_code"]      = a["patch_code"]
+            by_engineer[eng]["employment_type"] = a["employment_type"]
 
     result = []
     for eng_id, d in by_engineer.items():
@@ -702,10 +766,10 @@ def optimise_workforce_allocation(
     forecast_regions = {r["region_code"]: r for r in forecast.get("regions", [])}
 
     region_codes = ["NW", "NE", "MID", "SE", "SW", "WAL", "SCO", "YRK"]
-    engineer_counts = {}
-    for rc in region_codes:
-        kpis = get_field_ops_kpis(rc, year)
-        engineer_counts[rc] = kpis["total_engineers"]
+    eng_by_region = defaultdict(int)
+    for e in get_engineers():
+        eng_by_region[e.get("region_code")] += 1
+    engineer_counts = {rc: eng_by_region.get(rc, 0) for rc in region_codes}
 
     # ── Build region state ───────────────────────────────────────────────────
     region_state = {}

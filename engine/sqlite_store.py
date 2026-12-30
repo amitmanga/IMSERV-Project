@@ -61,6 +61,8 @@ INDEXES = [
 _BUILD_LOCK = threading.Lock()
 _READY_SIGNATURE: str | None = None
 _LAST_ERROR_SIGNATURE: str | None = None
+_THREAD_LOCAL = threading.local()
+_DB_GENERATION = 0
 
 
 def sqlite_enabled() -> bool:
@@ -112,6 +114,41 @@ def _connect(path: Path = DB_PATH, row_factory=sqlite3.Row) -> sqlite3.Connectio
         conn.row_factory = row_factory
     conn.execute("PRAGMA cache_size=-4000")
     conn.execute("PRAGMA temp_store=FILE")
+    conn.execute("PRAGMA mmap_size=0")
+    return conn
+
+
+def _db_file_sig() -> tuple:
+    try:
+        st = DB_PATH.stat()
+        return (_DB_GENERATION, str(DB_PATH), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (_DB_GENERATION, str(DB_PATH), 0, 0)
+
+
+def close_thread_connection() -> None:
+    """Close the calling thread's pooled read connection, if any."""
+    conn = getattr(_THREAD_LOCAL, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        _THREAD_LOCAL.conn = None
+        _THREAD_LOCAL.sig = None
+
+
+def _get_read_connection() -> sqlite3.Connection:
+    """Return a reusable thread-local read connection, refreshing if the DB changed."""
+    sig = _db_file_sig()
+    conn = getattr(_THREAD_LOCAL, "conn", None)
+    if conn is not None and getattr(_THREAD_LOCAL, "sig", None) == sig:
+        return conn
+    close_thread_connection()
+    conn = _connect(DB_PATH, row_factory=None)
+    conn.execute("PRAGMA query_only=ON")
+    _THREAD_LOCAL.conn = conn
+    _THREAD_LOCAL.sig = sig
     return conn
 
 
@@ -192,13 +229,13 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
 
 
 def _build_database(signature: str) -> None:
+    global _DB_GENERATION
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = DB_PATH.with_suffix(".db.tmp")
     if tmp_path.exists():
         tmp_path.unlink()
 
     conn = sqlite3.connect(tmp_path)
-    conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode=OFF")
         conn.execute("PRAGMA synchronous=OFF")
@@ -225,7 +262,9 @@ def _build_database(signature: str) -> None:
     finally:
         conn.close()
 
+    close_thread_connection()
     os.replace(tmp_path, DB_PATH)
+    _DB_GENERATION += 1
 
 
 def ensure_sqlite_store(force: bool = False) -> bool:
@@ -268,24 +307,20 @@ def build_sqlite_store(force: bool = True) -> bool:
 def row_counts() -> dict:
     if not ensure_sqlite_store():
         return {}
-    conn = None
     try:
-        conn = _connect()
+        conn = _get_read_connection()
         row = conn.execute("SELECT value FROM _imserv_meta WHERE key = 'row_counts'").fetchone()
-        return json.loads(row["value"]) if row else {}
+        return json.loads(row[0]) if row else {}
     except (sqlite3.Error, json.JSONDecodeError):
         return {}
-    finally:
-        if conn is not None:
-            conn.close()
 
 
-def _rows_from_cursor(cursor: sqlite3.Cursor):
+def _rows_from_cursor(cursor: sqlite3.Cursor, col_names: tuple[str, ...]):
     try:
         for row in cursor:
-            yield dict(row)
+            yield dict(zip(col_names, row))
     finally:
-        cursor.connection.close()
+        cursor.close()
 
 
 def iter_rows(
@@ -293,6 +328,7 @@ def iter_rows(
     where_sql: str = "",
     params: Iterable = (),
     columns: list[str] | tuple[str, ...] | None = None,
+    as_dict: bool = True,
 ):
     if not ensure_sqlite_store():
         return None
@@ -304,9 +340,17 @@ def iter_rows(
     if where_sql:
         sql += f" WHERE {where_sql}"
     try:
-        conn = _connect()
+        conn = _get_read_connection()
         cursor = conn.execute(sql, tuple(params))
-        return _rows_from_cursor(cursor)
+        if not as_dict:
+            def _tuple_gen():
+                try:
+                    yield from cursor
+                finally:
+                    cursor.close()
+            return _tuple_gen()
+        col_names = tuple(desc[0] for desc in cursor.description)
+        return _rows_from_cursor(cursor, col_names)
     except sqlite3.Error as exc:
         print(f"IMSERV: SQLite read failed for {filename}; falling back to CSV ({exc})")
         return None
@@ -323,16 +367,12 @@ def count_rows(filename: str) -> int | None:
     table = TABLE_BY_FILE.get(filename)
     if not table:
         return None
-    conn = None
     try:
-        conn = _connect()
+        conn = _get_read_connection()
         row = conn.execute(f"SELECT COUNT(*) AS n FROM {_quote_ident(table)}").fetchone()
-        return int(row["n"]) if row else 0
+        return int(row[0]) if row else 0
     except sqlite3.Error:
         return None
-    finally:
-        if conn is not None:
-            conn.close()
 
 
 def iter_query_rows(sql: str, params: Iterable = (), as_dict: bool = True):
@@ -340,36 +380,48 @@ def iter_query_rows(sql: str, params: Iterable = (), as_dict: bool = True):
     if not ensure_sqlite_store():
         return None
     try:
-        conn = _connect(row_factory=sqlite3.Row if as_dict else None)
+        conn = _get_read_connection()
         cursor = conn.execute(sql, tuple(params))
     except sqlite3.Error as exc:
         print(f"IMSERV: SQLite query failed; falling back to Python aggregation ({exc})")
         return None
 
-    def _gen():
+    if not as_dict:
+        def _tuple_gen():
+            try:
+                yield from cursor
+            finally:
+                cursor.close()
+        return _tuple_gen()
+
+    col_names = tuple(desc[0] for desc in cursor.description)
+
+    def _dict_gen():
         try:
             for row in cursor:
-                yield dict(row) if as_dict else row
+                yield dict(zip(col_names, row))
         finally:
-            conn.close()
+            cursor.close()
 
-    return _gen()
+    return _dict_gen()
 
 
 def query_rows(sql: str, params: Iterable = ()) -> list[dict] | None:
     """Run a read-only SQLite query and return dictionaries, or None on fallback."""
     if not ensure_sqlite_store():
         return None
-    conn = None
+    cursor = None
     try:
-        conn = _connect()
-        return [dict(row) for row in conn.execute(sql, tuple(params))]
+        conn = _get_read_connection()
+        cursor = conn.execute(sql, tuple(params))
+        col_names = tuple(desc[0] for desc in cursor.description)
+        return [dict(zip(col_names, row)) for row in cursor]
     except sqlite3.Error as exc:
         print(f"IMSERV: SQLite query failed; falling back to Python aggregation ({exc})")
         return None
     finally:
-        if conn is not None:
-            conn.close()
+        if cursor is not None:
+            cursor.close()
 
 
 def status() -> dict:

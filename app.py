@@ -9,11 +9,13 @@ Modules:
   4. Field Operations & Engineer Planning — scheduling + optimisation
   5. Financial Scenario Planning      — cost/revenue simulation
 """
+import gzip
 import os
 import json
 import threading
 import urllib.error
 import urllib.request
+import zlib as _zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 from datetime import date, datetime, timedelta
@@ -30,9 +32,27 @@ BASE_DIR = Path(__file__).resolve().parent
 # ─── Flask App ────────────────────────────────────────────────────────────────
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.secret_key = os.getenv("SECRET_KEY", "exl-dev-secret-2026")
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 60 * 60 * 24 * 30  # 30d browser cache for ?v= assets
 CORS(app)
 _DATA_READY = False
 SUPPORTED_YEARS = {2025, 2026}
+
+_CACHEABLE_API_PATHS = frozenset({
+    "/api/regions",
+    "/api/filters",
+    "/api/data/actual-window",
+})
+_COMPRESSIBLE_MIMETYPES = frozenset({
+    "text/html",
+    "text/css",
+    "text/plain",
+    "text/csv",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "application/json",
+    "image/svg+xml",
+})
 
 def _request_year(default: int = 2025) -> int:
     """Return a supported dashboard year; stale years fall back to 2025."""
@@ -42,12 +62,35 @@ def _request_year(default: int = 2025) -> int:
         return default
     return year if year in SUPPORTED_YEARS else default
 
-# ─── After-request: no-cache for all /api/* routes (mirrors DAA pattern) ─────
+# ─── After-request: caching headers + lightweight gzip compression ──────────
 @app.after_request
 def add_api_no_cache_headers(response):
     if request.path.startswith("/api/"):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response.headers["Pragma"]        = "no-cache"
+        if request.path in _CACHEABLE_API_PATHS and response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=300"
+        else:
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"]        = "no-cache"
+
+    if (
+        not response.direct_passthrough
+        and response.status_code == 200
+        and response.mimetype in _COMPRESSIBLE_MIMETYPES
+        and "Content-Encoding" not in response.headers
+        and "gzip" in request.headers.get("Accept-Encoding", "").lower()
+    ):
+        data = response.get_data()
+        if len(data) >= 1024:
+            compressed = gzip.compress(data, compresslevel=5)
+            if len(compressed) < len(data):
+                response.set_data(compressed)
+                response.headers["Content-Encoding"] = "gzip"
+                response.headers["Content-Length"] = str(len(compressed))
+                vary = response.headers.get("Vary")
+                if not vary:
+                    response.headers["Vary"] = "Accept-Encoding"
+                elif "accept-encoding" not in vary.lower():
+                    response.headers["Vary"] = f"{vary}, Accept-Encoding"
     return response
 
 
@@ -1631,10 +1674,11 @@ _VOICE_AGENTS = [
     "Ellie Wood", "Liam Hughes",
 ]
 
+_CRC32 = _zlib.crc32
+
 def _job_hash(job_ref: str, salt: str) -> int:
     """Stable hash of job_ref with a salt so different dimensions are independent."""
-    import zlib
-    return zlib.crc32((job_ref + salt).encode())
+    return _CRC32((job_ref + salt).encode())
 
 def _job_time_slot(job_ref: str, booked: bool = False) -> str:
     """Deterministic time slot from job_ref hash, biased by booking status and category to create realistic variation."""
@@ -1911,34 +1955,101 @@ def _get_timeslot_dashboard_data(region: str | None, ftype: str, fval: str, supp
         for name in _VOICE_AGENTS
     }
 
-    for job in iter_jobs_filtered(
-        region_code=region,
-        actual_only=True,
-        start=start,
-        end=end,
-        columns=job_columns,
-    ):
-        if job.get("is_forecast", "0") != "0":
-            continue
-        if region and job.get("region_code") != region:
+    # Hoist lookups and cache date -> (requested_date, dow, passes_filter)
+    # because there are only ~365 unique dates across ~187k rows.
+    crc32 = _CRC32
+    biz_cats = _BIZ_CATEGORIES
+    n_biz = len(biz_cats)
+    voice_agents = _VOICE_AGENTS
+    n_agents = len(voice_agents)
+    days_set = frozenset(DAYS)
+    date_cache: dict[str, tuple[str | None, bool]] = {}
+
+    row_iter = None
+    try:
+        from engine.sqlite_store import iter_query_rows
+        where = ["is_forecast = '0'"]
+        params = []
+        if region:
+            where.append("region_code = ?")
+            params.append(region)
+        if start:
+            where.append("requested_date >= ?")
+            params.append(start)
+        if end:
+            where.append("requested_date <= ?")
+            params.append(end)
+        row_iter = iter_query_rows(
+            "SELECT job_ref, requested_date, primary_channel, supplier_name, "
+            "booked_date, status, contacts_count "
+            f"FROM master_operations WHERE {' AND '.join(where)}",
+            params,
+            as_dict=False,
+        )
+    except Exception:
+        row_iter = None
+
+    if row_iter is None:
+        def _csv_tuple_iter():
+            for job in iter_jobs_filtered(
+                region_code=region,
+                actual_only=True,
+                start=start,
+                end=end,
+                columns=job_columns,
+            ):
+                if job.get("is_forecast", "0") != "0":
+                    continue
+                if region and job.get("region_code") != region:
+                    continue
+                yield (
+                    job.get("job_ref", ""),
+                    job.get("requested_date", ""),
+                    job.get("primary_channel") or "Unknown",
+                    job.get("supplier_name") or "",
+                    job.get("booked_date") or "",
+                    job.get("status") or "",
+                    job.get("contacts_count"),
+                )
+        row_iter = _csv_tuple_iter()
+
+    for job_ref, req_raw, channel_raw, sup_raw, booked_raw, status, contacts_raw in row_iter:
+        req_key = req_raw or ""
+        cached_date = date_cache.get(req_key)
+        if cached_date is None:
+            parsed = _parse_ts_date(req_key)
+            if not _ts_filter_date(parsed, ftype, fval):
+                cached_date = (None, False)
+            else:
+                cached_date = (parsed.strftime("%a") if parsed else None, True)
+            date_cache[req_key] = cached_date
+        dow, passes = cached_date
+        if not passes:
             continue
 
-        requested = _parse_ts_date(job.get("requested_date", ""))
-        if not _ts_filter_date(requested, ftype, fval):
-            continue
-
-        supplier_name = (job.get("supplier_name") or "Unassigned Supplier").strip() or "Unassigned Supplier"
+        supplier_name = (sup_raw or "Unassigned Supplier").strip() or "Unassigned Supplier"
         supplier_counts[supplier_name] = supplier_counts.get(supplier_name, 0) + 1
         if supplier_key and supplier_name != supplier_key:
             continue
 
-        job_ref = job.get("job_ref", "")
-        booked = bool(job.get("booked_date"))
-        status = job.get("status", "")
+        booked = bool(booked_raw)
         complete = status == "Completed"
         cancelled = status == "Cancelled"
         aborted = status == "Aborted"
-        slot = _job_time_slot(job_ref, booked)
+
+        ref_str = job_ref or ""
+        h_ts = crc32((ref_str + "ts").encode()) % 100
+        h_bc = crc32((ref_str + "bc").encode())
+        bias = h_bc % 3
+        if booked:
+            if bias == 0:
+                slot = "Morning" if h_ts < 45 else ("Afternoon" if h_ts < 75 else "Evening")
+            elif bias == 1:
+                slot = "Morning" if h_ts < 25 else ("Afternoon" if h_ts < 75 else "Evening")
+            else:
+                slot = "Morning" if h_ts < 20 else ("Afternoon" if h_ts < 50 else "Evening")
+        else:
+            slot = "Morning" if h_ts < 33 else ("Afternoon" if h_ts < 66 else "Evening")
 
         summary["attempts"] += 1
         if booked:
@@ -1950,65 +2061,89 @@ def _get_timeslot_dashboard_data(region: str | None, ftype: str, fval: str, supp
         if aborted:
             summary["aborts"] += 1
 
-        channel = job.get("primary_channel") or "Unknown"
-        channel_bucket = channel_data[slot].setdefault(channel, {"attempts": 0, "bookings": 0})
+        channel = channel_raw or "Unknown"
+        channel_bucket = channel_data[slot].get(channel)
+        if channel_bucket is None:
+            channel_bucket = {"attempts": 0, "bookings": 0}
+            channel_data[slot][channel] = channel_bucket
         channel_bucket["attempts"] += 1
         if booked:
             channel_bucket["bookings"] += 1
 
-        btype = _job_biz_category(job_ref)
-        dow = requested.strftime("%a") if requested else None
-        for store, key in ((by_slot, slot), (by_day, dow)):
-            if key not in store:
-                continue
-            bucket = store[key].setdefault(btype, {"attempts": 0, "bookings": 0, "completions": 0})
-            bucket["attempts"] += 1
-            if booked:
-                bucket["bookings"] += 1
-            if complete:
-                bucket["completions"] += 1
+        btype = biz_cats[h_bc % n_biz]
+        slot_store = by_slot[slot]
+        sb = slot_store.get(btype)
+        if sb is None:
+            sb = {"attempts": 0, "bookings": 0, "completions": 0}
+            slot_store[btype] = sb
+        sb["attempts"] += 1
+        if booked:
+            sb["bookings"] += 1
+        if complete:
+            sb["completions"] += 1
 
-        # Dialler outcome per business category
-        ob = biz_outcome_data.setdefault(btype, {
-            "attempts": 0, "bookings": 0, "completions": 0,
-            "by_slot": {s: {"attempts": 0, "bookings": 0, "completions": 0} for s in SLOTS},
-            "by_day":  {d: {"attempts": 0, "bookings": 0, "completions": 0} for d in DAYS},
-            "channels": {},
-        })
+        if dow in days_set:
+            day_store = by_day[dow]
+            db = day_store.get(btype)
+            if db is None:
+                db = {"attempts": 0, "bookings": 0, "completions": 0}
+                day_store[btype] = db
+            db["attempts"] += 1
+            if booked:
+                db["bookings"] += 1
+            if complete:
+                db["completions"] += 1
+
+        ob = biz_outcome_data.get(btype)
+        if ob is None:
+            ob = {
+                "attempts": 0, "bookings": 0, "completions": 0,
+                "by_slot": {s: {"attempts": 0, "bookings": 0, "completions": 0} for s in SLOTS},
+                "by_day":  {d: {"attempts": 0, "bookings": 0, "completions": 0} for d in DAYS},
+                "channels": {},
+            }
+            biz_outcome_data[btype] = ob
         ob["attempts"] += 1
-        if booked:    ob["bookings"]    += 1
-        if complete:  ob["completions"] += 1
-        ob["by_slot"][slot]["attempts"] += 1
-        if booked:    ob["by_slot"][slot]["bookings"]    += 1
-        if complete:  ob["by_slot"][slot]["completions"] += 1
-        if dow in DAYS:
-            ob["by_day"][dow]["attempts"] += 1
-            if booked:    ob["by_day"][dow]["bookings"]    += 1
-            if complete:  ob["by_day"][dow]["completions"] += 1
-        ch = job.get("primary_channel") or "Other"
+        ob_slot = ob["by_slot"][slot]
+        ob_slot["attempts"] += 1
+        if booked:
+            ob["bookings"] += 1
+            ob_slot["bookings"] += 1
+        if complete:
+            ob["completions"] += 1
+            ob_slot["completions"] += 1
+        if dow in days_set:
+            ob_day = ob["by_day"][dow]
+            ob_day["attempts"] += 1
+            if booked:
+                ob_day["bookings"] += 1
+            if complete:
+                ob_day["completions"] += 1
+        ch = channel_raw or "Other"
         ob["channels"][ch] = ob["channels"].get(ch, 0) + 1
 
-        contacts = to_int_fn(job.get("contacts_count"))
-        attempts[slot]["attempts"] += 1
-        attempts[slot]["contacts"] += contacts
+        att_s = attempts[slot]
+        att_s["attempts"] += 1
+        att_s["contacts"] += int(contacts_raw) if (contacts_raw and str(contacts_raw).isdigit()) else to_int_fn(contacts_raw)
         if booked:
-            attempts[slot]["bookings"] += 1
+            att_s["bookings"] += 1
 
-        agent = _job_voice_agent(job_ref)
-        agents[agent]["attempts"] += 1
-        agents[agent]["slots"][slot]["attempts"] += 1
+        ag = agents[voice_agents[crc32((ref_str + "va").encode()) % n_agents]]
+        ag_s = ag["slots"][slot]
+        ag["attempts"] += 1
+        ag_s["attempts"] += 1
         if booked:
-            agents[agent]["bookings"] += 1
-            agents[agent]["slots"][slot]["bookings"] += 1
+            ag["bookings"] += 1
+            ag_s["bookings"] += 1
         if complete:
-            agents[agent]["completions"] += 1
-            agents[agent]["slots"][slot]["completions"] += 1
+            ag["completions"] += 1
+            ag_s["completions"] += 1
         if cancelled:
-            agents[agent]["cancellations"] += 1
-            agents[agent]["slots"][slot]["cancellations"] += 1
+            ag["cancellations"] += 1
+            ag_s["cancellations"] += 1
         if aborted:
-            agents[agent]["aborts"] += 1
-            agents[agent]["slots"][slot]["aborts"] += 1
+            ag["aborts"] += 1
+            ag_s["aborts"] += 1
 
     suppliers = [
         {"name": name, "count": count}
@@ -2418,20 +2553,17 @@ _MV_JOB_COLUMNS = (
 
 
 def _mv_get_jobs_for_group(gid: int) -> list[dict]:
-    """Stream only the jobs belonging to a single meter group (no full-table RAM cache)."""
+    """Fetch only the jobs belonging to a single meter group using SQL filtering."""
     try:
-        from engine.sqlite_store import iter_query_rows
+        from engine.sqlite_store import query_rows
         col_sql = ", ".join(_MV_JOB_COLUMNS)
-        rows = iter_query_rows(
-            f"SELECT {col_sql} FROM master_operations WHERE is_forecast = '0'",
-            as_dict=False,
+        rows = query_rows(
+            f"SELECT {col_sql} FROM master_operations "
+            f"WHERE is_forecast = '0' AND (CAST(substr(job_ref, -7) AS INTEGER) % ?) = ?",
+            (_MV_N_METERS, gid),
         )
         if rows is not None:
-            matched = []
-            for row in rows:
-                if _mv_job_to_group(row[0] or "") == gid:
-                    matched.append(dict(zip(_MV_JOB_COLUMNS, row)))
-            return matched
+            return rows
     except Exception:
         pass
 

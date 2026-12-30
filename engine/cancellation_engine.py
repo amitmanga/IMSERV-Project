@@ -62,21 +62,49 @@ def get_cancellation_kpis(region_code: str = None, year: int = 2025) -> dict:
         dict with rates, volumes, trends, and regional comparison
     """
     total = cancelled = aborted = completed = 0
-    for r in iter_jobs_filtered(
-        region_code=region_code,
-        actual_only=True,
-        columns=("region_code", "is_forecast", "requested_date", "status"),
-    ):
-        if not _is_actual_job(r):
-            continue
-        total += 1
-        status = r.get("status")
-        if status == "Cancelled":
-            cancelled += 1
-        elif status == "Aborted":
-            aborted += 1
-        elif status == "Completed":
-            completed += 1
+    actual_start, actual_end = rolling_actual_window()
+    sql_rows = None
+    try:
+        from engine.sqlite_store import query_rows
+        where = "WHERE is_forecast = '0' AND requested_date >= ? AND requested_date <= ?"
+        params = [str(actual_start), str(actual_end)]
+        if region_code:
+            where += " AND region_code = ?"
+            params.append(region_code)
+        sql_rows = query_rows(
+            f"SELECT status, COUNT(*) AS n FROM master_operations {where} GROUP BY status",
+            params,
+        )
+    except Exception:
+        sql_rows = None
+
+    if sql_rows is not None:
+        for r in sql_rows:
+            n = int(r.get("n") or 0)
+            total += n
+            status = r.get("status")
+            if status == "Cancelled":
+                cancelled += n
+            elif status == "Aborted":
+                aborted += n
+            elif status == "Completed":
+                completed += n
+    else:
+        for r in iter_jobs_filtered(
+            region_code=region_code,
+            actual_only=True,
+            columns=("region_code", "is_forecast", "requested_date", "status"),
+        ):
+            if not _is_actual_job(r):
+                continue
+            total += 1
+            status = r.get("status")
+            if status == "Cancelled":
+                cancelled += 1
+            elif status == "Aborted":
+                aborted += 1
+            elif status == "Completed":
+                completed += 1
 
     cancel_rate = safe_pct(cancelled, total)
     abort_rate  = safe_pct(aborted, total - cancelled)
@@ -277,15 +305,36 @@ def get_regional_cancellation_heatmap(year: int = 2025) -> list:
         list of region stats sorted by cancellation rate desc
     """
     by_region: dict = defaultdict(lambda: defaultdict(int))
-    for r in iter_jobs_filtered(
-        actual_only=True,
-        columns=("region_code", "is_forecast", "requested_date", "status"),
-    ):
-        if not _is_actual_job(r):
-            continue
-        rc = r.get("region_code")
-        by_region[rc]["total"]    += 1
-        by_region[rc][r.get("status")] += 1
+    actual_start, actual_end = rolling_actual_window()
+    sql_rows = None
+    try:
+        from engine.sqlite_store import query_rows
+        sql_rows = query_rows(
+            "SELECT region_code, status, COUNT(*) AS n "
+            "FROM master_operations "
+            "WHERE is_forecast = '0' AND requested_date >= ? AND requested_date <= ? "
+            "GROUP BY region_code, status",
+            (str(actual_start), str(actual_end)),
+        )
+    except Exception:
+        sql_rows = None
+
+    if sql_rows is not None:
+        for r in sql_rows:
+            rc = r.get("region_code")
+            n = int(r.get("n") or 0)
+            by_region[rc]["total"] += n
+            by_region[rc][r.get("status")] += n
+    else:
+        for r in iter_jobs_filtered(
+            actual_only=True,
+            columns=("region_code", "is_forecast", "requested_date", "status"),
+        ):
+            if not _is_actual_job(r):
+                continue
+            rc = r.get("region_code")
+            by_region[rc]["total"]    += 1
+            by_region[rc][r.get("status")] += 1
 
     result = []
     for region_code, d in by_region.items():
@@ -392,13 +441,34 @@ def get_rebooking_analytics(region_code: str = None, year: int = 2025) -> dict:
 
     base_cancellations = Counter()
     supplier_cancels = Counter()
-    for row in iter_jobs_filtered(
-        actual_only=True,
-        columns=("region_code", "is_forecast", "requested_date", "status", "supplier_name"),
-    ):
-        if _is_actual_job(row) and row.get("status") == "Cancelled":
-            base_cancellations[row.get("region_code") or "Unknown"] += 1
-            supplier_cancels[row.get("supplier_name", "Unknown").strip() or "Unknown"] += 1
+    actual_start, actual_end = rolling_actual_window()
+    sql_rows = None
+    try:
+        from engine.sqlite_store import query_rows
+        sql_rows = query_rows(
+            "SELECT region_code, supplier_name, COUNT(*) AS n "
+            "FROM master_operations "
+            "WHERE is_forecast = '0' AND status = 'Cancelled' "
+            "AND requested_date >= ? AND requested_date <= ? "
+            "GROUP BY region_code, supplier_name",
+            (str(actual_start), str(actual_end)),
+        )
+    except Exception:
+        sql_rows = None
+
+    if sql_rows is not None:
+        for row in sql_rows:
+            n = int(row.get("n") or 0)
+            base_cancellations[row.get("region_code") or "Unknown"] += n
+            supplier_cancels[(row.get("supplier_name") or "Unknown").strip() or "Unknown"] += n
+    else:
+        for row in iter_jobs_filtered(
+            actual_only=True,
+            columns=("region_code", "is_forecast", "requested_date", "status", "supplier_name"),
+        ):
+            if _is_actual_job(row) and row.get("status") == "Cancelled":
+                base_cancellations[row.get("region_code") or "Unknown"] += 1
+                supplier_cancels[row.get("supplier_name", "Unknown").strip() or "Unknown"] += 1
 
     regions = ["NW", "NE", "MID", "SE", "SW", "WAL", "SCO", "YRK"] if not region_code else [region_code]
     data = []
