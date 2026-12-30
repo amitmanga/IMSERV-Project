@@ -215,7 +215,7 @@ def seed_rebooking_store(force: bool = False, db_path: Path | None = None) -> No
 
             jobs_csv = INPUTS_DIR / "rebooking_jobs.csv"
             with open(jobs_csv, encoding="utf-8-sig", newline="") as fh:
-                rows = list(csv.DictReader(fh))
+                now_ts = _utc_now()
                 conn.executemany(
                     """
                     INSERT INTO rebooking_jobs (
@@ -229,7 +229,7 @@ def seed_rebooking_store(force: bool = False, db_path: Path | None = None) -> No
                         dno_ref, is_vulnerable, vulnerability_reason, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    [
+                    (
                         (
                             r["job_ref"], r["scenario_tag"], r["scenario_label"], r["supplier_name"],
                             r["region_code"], r["region_name"], r["patch_code"], r["primary_channel"],
@@ -242,15 +242,14 @@ def seed_rebooking_store(force: bool = False, db_path: Path | None = None) -> No
                             r.get("d36_status") or r.get("d30_status", "CLEAR"),
                             r["dependency_flags"], r["dno_status"],
                             r.get("dno_ref", ""), int(r.get("is_vulnerable") or 0),
-                            r.get("vulnerability_reason", ""), _utc_now(),
+                            r.get("vulnerability_reason", ""), now_ts,
                         )
-                        for r in rows
-                    ],
+                        for r in csv.DictReader(fh)
+                    ),
                 )
 
             slots_csv = INPUTS_DIR / "rebooking_slots_28d.csv"
             with open(slots_csv, encoding="utf-8-sig", newline="") as fh:
-                srows = list(csv.DictReader(fh))
                 conn.executemany(
                     """
                     INSERT INTO rebooking_slots (
@@ -260,7 +259,7 @@ def seed_rebooking_store(force: bool = False, db_path: Path | None = None) -> No
                         slot_capacity, slot_booked, slot_available, regional_utilisation_pct
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    [
+                    (
                         (
                             s["slot_id"], s["slot_date"], int(s["day_offset"]), s["day_of_week"],
                             s["time_window"], s["window_hours"], s["region_code"], s["region_name"],
@@ -268,8 +267,8 @@ def seed_rebooking_store(force: bool = False, db_path: Path | None = None) -> No
                             s["supplier_affiliation"], int(s["slot_capacity"]), int(s["slot_booked"]),
                             int(s["slot_available"]), float(s["regional_utilisation_pct"]),
                         )
-                        for s in srows
-                    ],
+                        for s in csv.DictReader(fh)
+                    ),
                 )
 
             conn.execute(

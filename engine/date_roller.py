@@ -64,20 +64,34 @@ def _write_rows(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+def _roll_csv_stream(path: Path, transform_fn) -> None:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with open(path, encoding="utf-8-sig", newline="") as src:
+        reader = csv.DictReader(src)
+        fieldnames = list(reader.fieldnames or [])
+        with open(tmp_path, "w", encoding="utf-8", newline="") as dst:
+            writer = csv.DictWriter(dst, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            for row in reader:
+                transform_fn(row)
+                writer.writerow(row)
+    tmp_path.replace(path)
+
+
 def _first_actual_date() -> date | None:
     path = INPUTS_DIR / "master_operations.csv"
     if not path.exists():
         return None
 
-    _, rows = _read_rows(path)
-    actual_dates = [
-        parsed
-        for row in rows
-        if str(row.get("is_forecast", "0")) == "0"
-        for parsed in [parse_iso_date(row.get("requested_date"))]
-        if parsed
-    ]
-    return min(actual_dates) if actual_dates else None
+    earliest: date | None = None
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            if str(row.get("is_forecast", "0")) != "0":
+                continue
+            parsed = parse_iso_date(row.get("requested_date"))
+            if parsed and (earliest is None or parsed < earliest):
+                earliest = parsed
+    return earliest
 
 
 def _refresh_calendar_columns(filename: str, row: dict) -> None:
@@ -155,23 +169,21 @@ def roll_existing_data_dates(today: date | None = None) -> dict:
         path = INPUTS_DIR / filename
         if not path.exists():
             continue
-        fieldnames, rows = _read_rows(path)
-        for row in rows:
-            for field in fields:
+
+        def _shift_row(row: dict, _fields=fields, _fn=filename) -> None:
+            for field in _fields:
                 if field in row:
                     row[field] = _shift_iso(row.get(field), months)
-            _refresh_calendar_columns(filename, row)
-        _write_rows(path, fieldnames, rows)
+            _refresh_calendar_columns(_fn, row)
+
+        _roll_csv_stream(path, _shift_row)
         result["files_updated"].append(filename)
 
     for filename in MONTH_YEAR_FILES:
         path = INPUTS_DIR / filename
         if not path.exists():
             continue
-        fieldnames, rows = _read_rows(path)
-        for row in rows:
-            _shift_year_month(row, months)
-        _write_rows(path, fieldnames, rows)
+        _roll_csv_stream(path, lambda row: _shift_year_month(row, months))
         result["files_updated"].append(filename)
 
     _update_manifest(profile)

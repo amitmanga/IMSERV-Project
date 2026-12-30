@@ -17,7 +17,7 @@ from typing import Iterable
 BASE_DIR = Path(__file__).resolve().parent.parent
 INPUTS_DIR = BASE_DIR / "data" / "inputs"
 DB_PATH = BASE_DIR / "data" / "imserv.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 DATASET_FILES = [
     "master_operations.csv",
@@ -49,18 +49,9 @@ TABLE_BY_FILE = {
 INDEXES = [
     ("master_operations", "idx_master_forecast_region_date", ["is_forecast", "region_code", "requested_date"]),
     ("master_operations", "idx_master_forecast_status_region", ["is_forecast", "status", "region_code"]),
-    ("master_operations", "idx_master_region_status", ["region_code", "status"]),
-    ("master_operations", "idx_master_requested_date", ["requested_date"]),
-    ("master_operations", "idx_master_job_ref", ["job_ref"]),
-    ("master_operations", "idx_master_cancel_group", ["is_forecast", "status", "region_code", "supplier_name", "cancellation_reason"]),
-    ("master_operations", "idx_master_abort_lookup", ["is_forecast", "status", "region_code", "job_ref", "supplier_name", "abort_reason"]),
-    ("master_operations", "idx_master_journey_group", ["is_forecast", "region_code", "supplier_name", "status", "booked_date", "primary_channel", "job_type", "contacts_count"]),
     ("channel_volume", "idx_channel_year_region_date", ["year", "region_code", "contact_date"]),
-    ("channel_volume", "idx_channel_region_channel", ["region_code", "channel"]),
     ("booking_journey", "idx_journey_region_week", ["region_code", "week_start"]),
     ("engineer_availability", "idx_avail_year_region_date", ["year", "region_code", "avail_date"]),
-    ("engineer_availability", "idx_avail_engineer_year", ["engineer_id", "year"]),
-    ("engineer_availability", "idx_avail_region_status", ["region_code", "status"]),
     ("capacity_demand", "idx_capacity_year_region_week", ["year", "region_code", "week_number"]),
     ("financial_data", "idx_financial_year_region_month", ["year", "region_code", "month_num"]),
     ("field_engineers", "idx_field_engineers_year_region", ["year", "region_code"]),
@@ -115,9 +106,12 @@ def _source_signature() -> str:
     return json.dumps(items, sort_keys=True, separators=(",", ":"))
 
 
-def _connect(path: Path = DB_PATH) -> sqlite3.Connection:
+def _connect(path: Path = DB_PATH, row_factory=sqlite3.Row) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
-    conn.row_factory = sqlite3.Row
+    if row_factory is not None:
+        conn.row_factory = row_factory
+    conn.execute("PRAGMA cache_size=-4000")
+    conn.execute("PRAGMA temp_store=FILE")
     return conn
 
 
@@ -153,11 +147,12 @@ def _load_csv_table(conn: sqlite3.Connection, filename: str) -> int:
         return 0
 
     with open(path, encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        fieldnames = reader.fieldnames or []
+        reader = csv.reader(f)
+        fieldnames = next(reader, None) or []
         if not fieldnames:
             return 0
 
+        num_cols = len(fieldnames)
         column_defs = ", ".join(f"{_quote_ident(name)} TEXT" for name in fieldnames)
         conn.execute(f"CREATE TABLE {_quote_ident(table)} ({column_defs})")
         placeholders = ", ".join("?" for _ in fieldnames)
@@ -167,10 +162,14 @@ def _load_csv_table(conn: sqlite3.Connection, filename: str) -> int:
         batch = []
         count = 0
         for row in reader:
-            if not any(value and str(value).strip() for value in row.values()):
+            if not row or not any(v and v.strip() for v in row):
                 continue
-            batch.append([row.get(name, "") for name in fieldnames])
-            if len(batch) >= 5000:
+            if len(row) < num_cols:
+                row.extend([""] * (num_cols - len(row)))
+            elif len(row) > num_cols:
+                row = row[:num_cols]
+            batch.append(row)
+            if len(batch) >= 2000:
                 conn.executemany(insert_sql, batch)
                 count += len(batch)
                 batch.clear()
@@ -203,8 +202,8 @@ def _build_database(signature: str) -> None:
     try:
         conn.execute("PRAGMA journal_mode=OFF")
         conn.execute("PRAGMA synchronous=OFF")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA cache_size=-64000")
+        conn.execute("PRAGMA temp_store=FILE")
+        conn.execute("PRAGMA cache_size=-8000")
         conn.execute("BEGIN")
         conn.execute("CREATE TABLE _imserv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         counts = {}
@@ -334,6 +333,27 @@ def count_rows(filename: str) -> int | None:
     finally:
         if conn is not None:
             conn.close()
+
+
+def iter_query_rows(sql: str, params: Iterable = (), as_dict: bool = True):
+    """Stream rows from a read-only SQLite query, or return None on fallback."""
+    if not ensure_sqlite_store():
+        return None
+    try:
+        conn = _connect(row_factory=sqlite3.Row if as_dict else None)
+        cursor = conn.execute(sql, tuple(params))
+    except sqlite3.Error as exc:
+        print(f"IMSERV: SQLite query failed; falling back to Python aggregation ({exc})")
+        return None
+
+    def _gen():
+        try:
+            for row in cursor:
+                yield dict(row) if as_dict else row
+        finally:
+            conn.close()
+
+    return _gen()
 
 
 def query_rows(sql: str, params: Iterable = ()) -> list[dict] | None:

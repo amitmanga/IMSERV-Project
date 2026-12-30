@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from datetime import date, timedelta
 
 from engine.ingestion import (
-    iter_channel_volume, get_booking_journey, iter_jobs, get_capacity_demand,
+    iter_channel_volume, get_booking_journey, iter_jobs, iter_jobs_filtered, get_capacity_demand,
     get_forecast_baseline_2025,
     to_int, to_float, safe_pct
 )
@@ -540,9 +540,11 @@ def get_booking_conversion_funnel(region_code: str = None, year: int = 2025) -> 
     total_not_completed = max(total_after_aborts - total_completions, 0)
 
     not_completed_reasons = Counter()
-    for job in iter_jobs():
-        if region_code and job.get("region_code") != region_code:
-            continue
+    for job in iter_jobs_filtered(
+        region_code=region_code,
+        actual_only=True,
+        columns=("region_code", "is_forecast", "requested_date", "status", "job_type"),
+    ):
         if not _is_actual_job(job):
             continue
         if job.get("status") == "Booked":
@@ -669,9 +671,11 @@ def get_decomposition_tree(region_code: str = None, year: int = 2025) -> dict:
     reg_loaded     = defaultdict(int)
     reg_not_booked = defaultdict(int)
 
-    for job in iter_jobs():
-        if region_code and job.get("region_code") != region_code:
-            continue
+    for job in iter_jobs_filtered(
+        region_code=region_code,
+        actual_only=True,
+        columns=("region_code", "is_forecast", "requested_date", "booked_date", "primary_channel", "status"),
+    ):
         if not _is_actual_job(job):
             continue
 

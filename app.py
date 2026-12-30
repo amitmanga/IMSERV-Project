@@ -236,7 +236,7 @@ def _input_file_signature(filename: str) -> tuple:
 
 _JOURNEY_CACHE = {}
 _JOURNEY_CACHE_LOCK = threading.RLock()
-_JOURNEY_CACHE_MAX = 24
+_JOURNEY_CACHE_MAX = 8 if os.getenv("RENDER") else 24
 
 
 def _journey_source_signature() -> tuple:
@@ -805,7 +805,7 @@ def forecasting_planning_target_kpis():
 
 _CANCELLATION_CACHE = {}
 _CANCELLATION_CACHE_LOCK = threading.RLock()
-_CANCELLATION_CACHE_MAX = 24
+_CANCELLATION_CACHE_MAX = 8 if os.getenv("RENDER") else 24
 
 
 def _cancellation_source_signature() -> tuple:
@@ -879,8 +879,9 @@ def _get_cancellation_dashboard_data(region: str | None, year: int, include_abor
         reason_supplier_abort[reason][supplier] += count
 
     used_sqlite = False
+    abort_rows = None
     try:
-        from engine.sqlite_store import query_rows
+        from engine.sqlite_store import query_rows, iter_query_rows
         base_where = "WHERE is_forecast = '0'"
         base_params = []
         if region:
@@ -906,7 +907,7 @@ def _get_cancellation_dashboard_data(region: str | None, year: int, include_abor
             GROUP BY region_code, supplier_name, cancellation_reason
         """, base_params)
         abort_where = base_where + " AND status = 'Aborted'"
-        abort_rows = query_rows(f"""
+        abort_rows = iter_query_rows(f"""
             SELECT job_ref, region_code, supplier_name, abort_reason
             FROM master_operations
             {abort_where}
@@ -914,6 +915,8 @@ def _get_cancellation_dashboard_data(region: str | None, year: int, include_abor
         used_sqlite = status_rows is not None and cancellation_rows is not None and abort_rows is not None
     except Exception:
         used_sqlite = False
+        if abort_rows is not None and hasattr(abort_rows, "close"):
+            abort_rows.close()
 
     if used_sqlite:
         for row in status_rows:
@@ -1669,7 +1672,7 @@ DAYS  = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
 _TIMESLOT_CACHE = {}
 _TIMESLOT_CACHE_LOCK = threading.RLock()
-_TIMESLOT_CACHE_MAX = 32
+_TIMESLOT_CACHE_MAX = 8 if os.getenv("RENDER") else 32
 
 def _timeslot_source_signature() -> tuple:
     """Return a compact signature for invalidating derived time-slot analytics."""
@@ -2407,30 +2410,37 @@ _MV_JOB_LABELS = {
 }
 _MV_CHANNELS   = ["Phone", "SMS", "Email", "Web Portal", "Field Visit"]
 
-_MV_INDEX_CACHE:     dict | None = None
-_MV_INDEX_CACHE_SIG: tuple | None = None
-_MV_INDEX_LOCK = threading.Lock()
+_MV_JOB_COLUMNS = (
+    "job_ref", "meter_type", "status", "completed_date", "booked_date",
+    "contact_date", "job_type", "cancellation_reason", "abort_reason",
+    "primary_channel", "supplier_name", "region_name", "patch_code",
+)
 
 
-def _mv_get_index() -> dict:
-    """Build once and cache a gid→[jobs] lookup dict from master_operations.csv.
-    Subsequent lookups are O(1) dict access instead of a full 374k-row scan."""
-    global _MV_INDEX_CACHE, _MV_INDEX_CACHE_SIG
-    sig = _input_file_signature("master_operations.csv")
-    with _MV_INDEX_LOCK:
-        if _MV_INDEX_CACHE is not None and _MV_INDEX_CACHE_SIG == sig:
-            return _MV_INDEX_CACHE
-        _, _, _, _, _, iter_jobs_fn = _get_ingestion()
-        index: dict[int, list] = {}
-        for j in iter_jobs_fn():
-            if j.get("is_forecast", "0") != "0":
-                continue
-            gid = _mv_job_to_group(j.get("job_ref", ""))
-            if gid >= 0:
-                index.setdefault(gid, []).append(j)
-        _MV_INDEX_CACHE = index
-        _MV_INDEX_CACHE_SIG = sig
-        return index
+def _mv_get_jobs_for_group(gid: int) -> list[dict]:
+    """Stream only the jobs belonging to a single meter group (no full-table RAM cache)."""
+    try:
+        from engine.sqlite_store import iter_query_rows
+        col_sql = ", ".join(_MV_JOB_COLUMNS)
+        rows = iter_query_rows(
+            f"SELECT {col_sql} FROM master_operations WHERE is_forecast = '0'",
+            as_dict=False,
+        )
+        if rows is not None:
+            matched = []
+            for row in rows:
+                if _mv_job_to_group(row[0] or "") == gid:
+                    matched.append(dict(zip(_MV_JOB_COLUMNS, row)))
+            return matched
+    except Exception:
+        pass
+
+    from engine.ingestion import iter_jobs_filtered
+    matched = []
+    for j in iter_jobs_filtered(actual_only=True, columns=_MV_JOB_COLUMNS):
+        if _mv_job_to_group(j.get("job_ref", "")) == gid:
+            matched.append(j)
+    return matched
 
 
 def _mv_job_to_group(job_ref: str) -> int:
@@ -2489,11 +2499,10 @@ def meter_view_api():
         return jsonify({"error": "Invalid meter point number"}), 404
 
     try:
-        index = _mv_get_index()
+        jobs = _mv_get_jobs_for_group(gid)
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
 
-    jobs = index.get(gid, [])
     if not jobs:
         return jsonify({"error": "No records found for this meter point number"}), 404
 
@@ -2717,8 +2726,10 @@ def _release_generation_lock() -> None:
 
 def _auto_generate_data_enabled() -> bool:
     import os
-    val = os.getenv("IMSERV_AUTO_GENERATE_DATA", "").lower()
-    if val in ("false", "0", "no", "disabled"):
+    val = os.getenv("IMSERV_AUTO_GENERATE_DATA")
+    if val is not None:
+        return val.lower() not in ("false", "0", "no", "disabled")
+    if os.getenv("RENDER"):
         return False
     return True
 

@@ -6,7 +6,7 @@ import hashlib as _ce_hl
 from collections import defaultdict, Counter
 
 from engine.ingestion import (
-    iter_jobs, get_booking_journey,
+    iter_jobs, iter_jobs_filtered, get_booking_journey,
     to_float, safe_pct
 )
 from engine.date_windows import (
@@ -62,9 +62,11 @@ def get_cancellation_kpis(region_code: str = None, year: int = 2025) -> dict:
         dict with rates, volumes, trends, and regional comparison
     """
     total = cancelled = aborted = completed = 0
-    for r in iter_jobs():
-        if region_code and r.get("region_code") != region_code:
-            continue
+    for r in iter_jobs_filtered(
+        region_code=region_code,
+        actual_only=True,
+        columns=("region_code", "is_forecast", "requested_date", "status"),
+    ):
         if not _is_actual_job(r):
             continue
         total += 1
@@ -108,9 +110,14 @@ def get_cancellation_root_causes(
     reason_supplier_cancellation: dict = defaultdict(Counter)
     reason_supplier_abort: dict = defaultdict(Counter)
 
-    for r in iter_jobs():
-        if region_code and r.get("region_code") != region_code:
-            continue
+    for r in iter_jobs_filtered(
+        region_code=region_code,
+        actual_only=True,
+        columns=(
+            "job_ref", "region_code", "is_forecast", "requested_date",
+            "status", "supplier_name", "cancellation_reason", "abort_reason",
+        ),
+    ):
         if not _is_actual_job(r):
             continue
 
@@ -270,7 +277,10 @@ def get_regional_cancellation_heatmap(year: int = 2025) -> list:
         list of region stats sorted by cancellation rate desc
     """
     by_region: dict = defaultdict(lambda: defaultdict(int))
-    for r in iter_jobs():
+    for r in iter_jobs_filtered(
+        actual_only=True,
+        columns=("region_code", "is_forecast", "requested_date", "status"),
+    ):
         if not _is_actual_job(r):
             continue
         rc = r.get("region_code")
@@ -381,11 +391,14 @@ def get_rebooking_analytics(region_code: str = None, year: int = 2025) -> dict:
     rng.seed(42)
 
     base_cancellations = Counter()
-    for row in iter_jobs():
-        if not _is_actual_job(row):
-            continue
-        if row.get("status") == "Cancelled":
+    supplier_cancels = Counter()
+    for row in iter_jobs_filtered(
+        actual_only=True,
+        columns=("region_code", "is_forecast", "requested_date", "status", "supplier_name"),
+    ):
+        if _is_actual_job(row) and row.get("status") == "Cancelled":
             base_cancellations[row.get("region_code") or "Unknown"] += 1
+            supplier_cancels[row.get("supplier_name", "Unknown").strip() or "Unknown"] += 1
 
     regions = ["NW", "NE", "MID", "SE", "SW", "WAL", "SCO", "YRK"] if not region_code else [region_code]
     data = []
@@ -410,11 +423,6 @@ def get_rebooking_analytics(region_code: str = None, year: int = 2025) -> dict:
             "fast_rebook_pct":     fast_pct,
         })
         
-    supplier_cancels = Counter()
-    for r in iter_jobs():
-        if _is_actual_job(r) and r.get("status") == "Cancelled":
-            supplier_cancels[r.get("supplier_name", "Unknown").strip() or "Unknown"] += 1
-            
     sorted_suppliers = sorted(supplier_cancels.items(), key=lambda x: -x[1])
     top_15_suppliers = sorted_suppliers[:15]
     others_count = sum(x[1] for x in sorted_suppliers[15:])

@@ -134,7 +134,11 @@ def get_field_ops_kpis(region_code: str = None, year: int = 2025) -> dict:
     util_values = []
     year_str = str(year)
 
-    for a in iter_engineer_availability_filtered(region_code=region_code, year=year_str):
+    for a in iter_engineer_availability_filtered(
+        region_code=region_code,
+        year=year_str,
+        columns=("status", "jobs_completed", "jobs_target", "utilisation_pct"),
+    ):
         total_availability_days += 1
         status = a.get("status")
         if status == "Available":
@@ -279,6 +283,7 @@ def get_engineer_performance(region_code: str = None, year: int = 2025, top_n: i
         region_code=region_code,
         year=year_str,
         status="Available",
+        columns=("engineer_id", "jobs_completed", "jobs_target", "region_code", "patch_code", "employment_type"),
     ):
         eng = a["engineer_id"]
         by_engineer[eng]["days"]           += 1
@@ -419,7 +424,11 @@ def get_capacity_forecast_2026(
     fallback_absence_by_weekday = defaultdict(list)
     base_fte_by_year_region = defaultdict(set)
     _WEEKENDS = {"Saturday", "Sunday"}
-    for row in iter_engineer_availability_filtered(region_code=region_code, years=(2025, 2026)):
+    for row in iter_engineer_availability_filtered(
+        region_code=region_code,
+        years=(2025, 2026),
+        columns=("day_of_week", "region_code", "year", "week", "avail_date", "status", "engineer_id"),
+    ):
         if row.get("day_of_week") in _WEEKENDS:
             continue
         row_region = row.get("region_code")
